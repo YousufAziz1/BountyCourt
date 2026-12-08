@@ -542,6 +542,16 @@ function hasAgreeingVotes(tx: GenLayerTransaction): boolean | null {
   return null;
 }
 
+function formatReasonValue(val: unknown): string {
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
 function extractTxFailureReason(tx: GenLayerTransaction): string {
   const statusName = resolveStatusName(tx);
   const execName = resolveExecutionResultName(tx);
@@ -561,7 +571,6 @@ function extractTxFailureReason(tx: GenLayerTransaction): string {
   const possibleError =
     firstReceipt.error ||
     dataRecord.error ||
-    firstReceipt.result ||
     (execName && execName !== ExecutionResult.FINISHED_WITH_RETURN ? execName : undefined) ||
     (resultName &&
     resultName !== TransactionResult.AGREE &&
@@ -572,7 +581,7 @@ function extractTxFailureReason(tx: GenLayerTransaction): string {
     statusName;
 
   return possibleError
-    ? `Ruling not settled (${statusName ?? "UNKNOWN"}): ${String(possibleError)}`
+    ? `Ruling not settled (${statusName ?? "UNKNOWN"}): ${formatReasonValue(possibleError)}`
     : `Transaction did not reach finalized agreeing consensus (${statusName ?? "UNKNOWN"}).`;
 }
 
@@ -640,13 +649,24 @@ export function evaluateFinalizedConsensus(tx: GenLayerTransaction): {
     };
   }
 
+  // Keep polling while in any intermediate state (PENDING, PROPOSING, COMMITTING, REVEALING, ACCEPTED, etc.)
+  if (statusName !== TransactionStatus.FINALIZED) {
+    return {
+      finalized: false,
+      agreed: false,
+      stage: mapStatusToConsensusStage(statusName),
+      statusName,
+      resultName,
+    };
+  }
+
   if (
-    (tx.lifecycle?.state === "decided" || tx.lifecycle?.state === "finalized") &&
+    tx.lifecycle?.state === "finalized" &&
     tx.lifecycle.outcome &&
     tx.lifecycle.outcome !== "accepted"
   ) {
     return {
-      finalized: statusName === TransactionStatus.FINALIZED,
+      finalized: true,
       agreed: false,
       stage: "error",
       statusName,
@@ -657,7 +677,7 @@ export function evaluateFinalizedConsensus(tx: GenLayerTransaction): {
 
   if (execName && FAILED_EXECUTION_RESULTS.has(execName)) {
     return {
-      finalized: statusName === TransactionStatus.FINALIZED,
+      finalized: true,
       agreed: false,
       stage: "error",
       statusName,
@@ -668,7 +688,7 @@ export function evaluateFinalizedConsensus(tx: GenLayerTransaction): {
 
   if (resultName && DISAGREEING_TX_RESULTS.has(resultName)) {
     return {
-      finalized: statusName === TransactionStatus.FINALIZED,
+      finalized: true,
       agreed: false,
       stage: "error",
       statusName,
@@ -686,22 +706,12 @@ export function evaluateFinalizedConsensus(tx: GenLayerTransaction): {
     leaderExecResult === "NONDET_DISAGREE"
   ) {
     return {
-      finalized: statusName === TransactionStatus.FINALIZED,
+      finalized: true,
       agreed: false,
       stage: "error",
       statusName,
       resultName,
       reason: extractTxFailureReason(tx),
-    };
-  }
-
-  if (statusName !== TransactionStatus.FINALIZED) {
-    return {
-      finalized: false,
-      agreed: false,
-      stage: mapStatusToConsensusStage(statusName),
-      statusName,
-      resultName,
     };
   }
 
