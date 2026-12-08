@@ -140,6 +140,8 @@ def test_create_bounty_and_input_validation(direct_vm, direct_deploy, direct_ali
     assert bounty["ai_verdict"] == "PENDING"
     assert bounty["ai_score"] == 0
     assert bounty["submissions_count"] == 0
+    assert bounty["winner"] == ""
+    assert bounty["attempts"] == []
 
     with direct_vm.expect_revert("Bounty title is required"):
         contract.create_bounty("   ", "Valid description", "100 GEN")
@@ -195,8 +197,11 @@ def test_submit_proof_approved_and_validator_consensus(
     assert result["ai_verdict"] == "APPROVED"
     assert result["ai_score"] == 94
     assert result["submitter"].lower() == _addr_hex(direct_bob)
+    assert result["winner"].lower() == _addr_hex(direct_bob)
     assert result["evidence_status"] == 200
     assert result["submissions_count"] == 1
+    assert len(result["attempts"]) == 1
+    assert result["attempts"][0]["verdict"] == "APPROVED"
     assert "argparse" in result["ai_summary"]
 
     # Optimistic Democracy validator simulation agrees when observing same evidence
@@ -214,7 +219,7 @@ def test_submit_proof_approved_and_validator_consensus(
     }
 
 
-def test_submit_proof_rejected_and_creator_reopen(
+def test_rejected_attempt_keeps_bounty_open_and_allows_legitimate_winner(
     direct_vm, direct_deploy, direct_alice, direct_bob, direct_charlie
 ):
     contract = direct_deploy(CONTRACT_PATH)
@@ -245,29 +250,35 @@ def test_submit_proof_rejected_and_creator_reopen(
 
     direct_vm.sender = direct_charlie
     rejected = contract.submit_proof(bounty_id, broken_url, "Draft link")
-    assert rejected["status"] == "REJECTED"
+    # Unrelated/failing submission MUST NOT close someone else's OPEN bounty
+    assert rejected["status"] == "OPEN"
+    assert rejected["winner"] == ""
     assert rejected["ai_verdict"] == "REJECTED"
     assert rejected["ai_score"] == 15
     assert rejected["evidence_status"] == 404
     assert rejected["submissions_count"] == 1
+    assert len(rejected["attempts"]) == 1
+    assert rejected["attempts"][0]["verdict"] == "REJECTED"
+    assert rejected["attempts"][0]["submitter"].lower() == _addr_hex(direct_charlie)
+    assert rejected["attempts"][0]["proof_url"] == broken_url
+    assert rejected["attempts"][0]["score"] == 15
+    assert rejected["attempts"][0]["evidence_status"] == 404
 
-    # Non-creator cannot reopen
+    assert [b["id"] for b in contract.get_bounties_by_status("OPEN")] == [bounty_id]
+    assert [b["id"] for b in contract.get_bounties_by_status("REJECTED")] == [bounty_id]
+    assert contract.get_stats() == {
+        "total": 1,
+        "open": 1,
+        "approved": 0,
+        "rejected": 1,
+    }
+
+    # Non-creator cannot clear/reopen a bounty banner
     direct_vm.sender = direct_bob
     with direct_vm.expect_revert("Only the bounty creator"):
         contract.reopen_bounty(bounty_id)
 
-    # Creator reopens rejected bounty so revised proof can be submitted
-    direct_vm.sender = direct_alice
-    reopened = contract.reopen_bounty(bounty_id)
-    assert reopened["status"] == "OPEN"
-    assert reopened["ai_verdict"] == "PENDING"
-    assert reopened["ai_score"] == 0
-
-    # Open bounty cannot be reopened again
-    with direct_vm.expect_revert("Only rejected bounties"):
-        contract.reopen_bounty(bounty_id)
-
-    # Revised valid proof succeeds even with HTML wrapper and markdown-fenced JSON output
+    # Without requiring creator action, legitimate contributor Bob can still submit and win
     direct_vm.clear_mocks()
     fixed_url = "https://example.com/fixed-quickstart"
     direct_vm.mock_web(
@@ -290,16 +301,148 @@ def test_submit_proof_rejected_and_creator_reopen(
         + "\n```",
     )
 
-    direct_vm.sender = direct_charlie
+    direct_vm.sender = direct_bob
     approved = contract.submit_proof(bounty_id, fixed_url, "Updated with live link")
     assert approved["status"] == "APPROVED"
+    assert approved["ai_verdict"] == "APPROVED"
     assert approved["ai_score"] == 91
+    assert approved["submitter"].lower() == _addr_hex(direct_bob)
+    assert approved["winner"].lower() == _addr_hex(direct_bob)
     assert approved["submissions_count"] == 2
+    assert len(approved["attempts"]) == 2
+    assert approved["attempts"][0]["verdict"] == "REJECTED"
+    assert approved["attempts"][0]["submitter"].lower() == _addr_hex(direct_charlie)
+    assert approved["attempts"][1]["verdict"] == "APPROVED"
+    assert approved["attempts"][1]["submitter"].lower() == _addr_hex(direct_bob)
+
+    assert contract.get_stats() == {
+        "total": 1,
+        "open": 0,
+        "approved": 1,
+        "rejected": 1,
+    }
 
     # Approved bounty cannot be reopened by creator
     direct_vm.sender = direct_alice
-    with direct_vm.expect_revert("Only rejected bounties"):
+    with direct_vm.expect_revert("settled and cannot be reopened"):
         contract.reopen_bounty(bounty_id)
+
+
+def test_regression_unreachable_high_score_forced_rejected(
+    direct_vm, direct_deploy, direct_alice, direct_bob, direct_charlie
+):
+    contract = direct_deploy(CONTRACT_PATH)
+
+    direct_vm.sender = direct_alice
+    bounty_id = contract.create_bounty(
+        "Zero-Knowledge Verifier Audit",
+        "Publish full audit notes and verified PoC repository.",
+        "600 USDC",
+        "Public HTTP 200 report with reproduction tests.",
+    )
+
+    # Case A1: 404 URL where mocked LLM hallucinates APPROVED with score 95
+    direct_vm.mock_web(
+        r"example\.com/broken-404-proof",
+        {"status": 404, "body": "404 Not Found"},
+    )
+    direct_vm.mock_llm(
+        r"(?s)BountyCourt.*Zero-Knowledge Verifier Audit",
+        json.dumps(
+            {
+                "verdict": "APPROVED",
+                "score": 95,
+                "summary": "Everything looks complete.",
+            }
+        ),
+    )
+
+    direct_vm.sender = direct_charlie
+    res_404 = contract.submit_proof(
+        bounty_id, "https://example.com/broken-404-proof", "Claiming approval on 404"
+    )
+    assert res_404["status"] == "OPEN"
+    assert res_404["ai_verdict"] == "REJECTED"
+    assert res_404["ai_score"] == 95
+    assert res_404["evidence_status"] == 404
+    assert res_404["winner"] == ""
+    assert res_404["attempts"][0]["verdict"] == "REJECTED"
+    assert "Gate forced REJECTED" in res_404["ai_summary"]
+
+    # Case A2: 200 OK with empty / script-only unreadable body, mocked LLM returns APPROVED with score 92
+    direct_vm.clear_mocks()
+    direct_vm.mock_web(
+        r"example\.com/empty-200-proof",
+        {"status": 200, "body": "<html><script>window.__boot=1;</script>   </html>"},
+    )
+    direct_vm.mock_llm(
+        r"(?s)BountyCourt.*Zero-Knowledge Verifier Audit",
+        json.dumps(
+            {
+                "verdict": "APPROVED",
+                "score": 92,
+                "summary": "Approved despite blank page.",
+            }
+        ),
+    )
+
+    direct_vm.sender = direct_bob
+    res_empty = contract.submit_proof(
+        bounty_id, "https://example.com/empty-200-proof", "Blank SPA shell"
+    )
+    assert res_empty["status"] == "OPEN"
+    assert res_empty["ai_verdict"] == "REJECTED"
+    assert res_empty["evidence_status"] == 200
+    assert res_empty["attempts"][1]["verdict"] == "REJECTED"
+    assert res_empty["attempts"][1]["has_evidence"] is False
+    assert "empty or unreadable" in res_empty["ai_summary"]
+
+
+def test_regression_reachable_low_score_approved_forced_rejected(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    contract = direct_deploy(CONTRACT_PATH)
+
+    direct_vm.sender = direct_alice
+    bounty_id = contract.create_bounty(
+        "Solidity Gas Profiler",
+        "Deliver complete CLI profiler with unit tests and benchmarks.",
+        "350 GEN",
+        "HTTP 200 repo with benchmarks and passing test suite.",
+    )
+
+    # Case B: Reachable HTTP 200 URL where mocked LLM returns APPROVED with score 65 (< 70)
+    direct_vm.mock_web(
+        r"example\.com/partial-profiler",
+        {
+            "status": 200,
+            "body": "Initial stub README uploaded; benchmark suite still missing.",
+        },
+    )
+    direct_vm.mock_llm(
+        r"(?s)BountyCourt.*Solidity Gas Profiler",
+        json.dumps(
+            {
+                "verdict": "APPROVED",
+                "score": 65,
+                "summary": "Partial submission accepted by model despite score 65.",
+            }
+        ),
+    )
+
+    direct_vm.sender = direct_bob
+    res = contract.submit_proof(
+        bounty_id, "https://example.com/partial-profiler", "Partial work"
+    )
+    assert res["status"] == "OPEN"
+    assert res["ai_verdict"] == "REJECTED"
+    assert res["ai_score"] == 65
+    assert res["evidence_status"] == 200
+    assert res["winner"] == ""
+    assert len(res["attempts"]) == 1
+    assert res["attempts"][0]["verdict"] == "REJECTED"
+    assert res["attempts"][0]["score"] == 65
+    assert "below 70" in res["ai_summary"]
 
 
 def test_validator_rejects_divergent_or_malformed_leader(
@@ -342,7 +485,13 @@ def test_validator_rejects_divergent_or_malformed_leader(
     assert (
         direct_vm.run_validator(
             leader_result=json.dumps(
-                {"verdict": "REJECTED", "score": 20, "summary": "Conflicting ruling."}
+                {
+                    "verdict": "REJECTED",
+                    "score": 20,
+                    "summary": "Conflicting ruling.",
+                    "fetched_status": 200,
+                    "has_evidence": True,
+                }
             )
         )
         is False
@@ -352,7 +501,29 @@ def test_validator_rejects_divergent_or_malformed_leader(
     assert (
         direct_vm.run_validator(
             leader_result=json.dumps(
-                {"verdict": "APPROVED", "score": 50, "summary": "Too divergent."}
+                {
+                    "verdict": "APPROVED",
+                    "score": 50,
+                    "summary": "Too divergent.",
+                    "fetched_status": 200,
+                    "has_evidence": True,
+                }
+            )
+        )
+        is False
+    )
+
+    # Fabricated has_evidence flag fails validation
+    assert (
+        direct_vm.run_validator(
+            leader_result=json.dumps(
+                {
+                    "verdict": "APPROVED",
+                    "score": 90,
+                    "summary": "Mismatched evidence flag.",
+                    "fetched_status": 200,
+                    "has_evidence": False,
+                }
             )
         )
         is False

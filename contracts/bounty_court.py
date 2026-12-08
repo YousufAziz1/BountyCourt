@@ -63,6 +63,7 @@ class BountyCourt(gl.contract.Contract):
             "acceptance_criteria": clean_criteria,
             "reward_amount": clean_reward,
             "status": "OPEN",
+            "winner": "",
             "proof_url": "",
             "proof_notes": "",
             "submitter": "",
@@ -71,6 +72,7 @@ class BountyCourt(gl.contract.Contract):
             "ai_summary": "",
             "evidence_status": 0,
             "submissions_count": 0,
+            "attempts": [],
         }
 
         self.bounties[key] = json.dumps(record, separators=(",", ":"))
@@ -238,14 +240,13 @@ Respond with ONLY a valid JSON object matching this exact schema:
                 score = int(raw_score)
             score = max(0, min(100, score))
 
+            has_evidence = bool(evidence_text)
+
             raw_verdict = str(parsed.get("verdict", "")).strip().upper()
             if raw_verdict not in ("APPROVED", "REJECTED"):
                 verdict = "APPROVED" if score >= 70 else "REJECTED"
             else:
                 verdict = raw_verdict
-
-            if (fetched_status == 0 or fetched_status >= 400) and verdict == "APPROVED" and score < 70:
-                verdict = "REJECTED"
 
             summary = str(parsed.get("summary", "")).strip()
             if not summary:
@@ -257,7 +258,13 @@ Respond with ONLY a valid JSON object matching this exact schema:
                 summary = summary[:597] + "..."
 
             return json.dumps(
-                {"verdict": verdict, "score": score, "summary": summary},
+                {
+                    "verdict": verdict,
+                    "score": score,
+                    "summary": summary,
+                    "fetched_status": fetched_status,
+                    "has_evidence": has_evidence,
+                },
                 sort_keys=True,
             )
 
@@ -274,6 +281,8 @@ Respond with ONLY a valid JSON object matching this exact schema:
             leader_verdict = leader_data.get("verdict")
             leader_score = leader_data.get("score")
             leader_summary = leader_data.get("summary")
+            leader_fetched_status = leader_data.get("fetched_status")
+            leader_has_evidence = leader_data.get("has_evidence")
 
             if leader_verdict not in ("APPROVED", "REJECTED"):
                 return False
@@ -282,6 +291,14 @@ Respond with ONLY a valid JSON object matching this exact schema:
             if not (0 <= leader_score <= 100):
                 return False
             if not isinstance(leader_summary, str) or not leader_summary.strip():
+                return False
+            if (
+                not isinstance(leader_fetched_status, int)
+                or isinstance(leader_fetched_status, bool)
+                or not (0 <= leader_fetched_status <= 999)
+            ):
+                return False
+            if not isinstance(leader_has_evidence, bool):
                 return False
 
             try:
@@ -293,24 +310,83 @@ Respond with ONLY a valid JSON object matching this exact schema:
             return (
                 validator_data.get("verdict") == leader_verdict
                 and abs(int(validator_data.get("score", 0)) - leader_score) <= 25
+                and bool(validator_data.get("has_evidence")) == leader_has_evidence
+                and (200 <= int(validator_data.get("fetched_status", 0)) < 300)
+                == (200 <= leader_fetched_status < 300)
             )
 
         judgment_raw = gl.vm.run_nondet(evaluate_submission, validate_submission)
         judgment = json.loads(judgment_raw)
 
-        verdict = str(judgment["verdict"])
+        consensus_verdict = str(judgment["verdict"])
         score = int(judgment["score"])
         summary = str(judgment["summary"])
+        fetched_status = int(judgment.get("fetched_status", 0))
+        has_evidence = bool(judgment.get("has_evidence", False))
 
+        # Deterministic Approval Gate: never trust an LLM APPROVED label blindly.
+        # Approval requires 2xx HTTP reachability, readable non-empty body,
+        # AI score >= 70, and consensus verdict == APPROVED.
+        readable_2xx = (
+            200 <= evidence_status < 300
+            and 200 <= fetched_status < 300
+            and has_evidence
+        )
+        gate_passed = (
+            readable_2xx
+            and score >= 70
+            and consensus_verdict == "APPROVED"
+        )
+        verdict = "APPROVED" if gate_passed else "REJECTED"
+
+        if consensus_verdict == "APPROVED" and not gate_passed:
+            reasons: list[str] = []
+            if not (200 <= evidence_status < 300 and 200 <= fetched_status < 300):
+                reasons.append(f"HTTP status {evidence_status} is not 2xx")
+            if not has_evidence:
+                reasons.append("fetched webpage body is empty or unreadable")
+            if score < 70:
+                reasons.append(f"AI score {score}/100 is below 70")
+            summary = f"{summary} [Gate forced REJECTED: {'; '.join(reasons)}]"
+            if len(summary) > 600:
+                summary = summary[:597] + "..."
+
+        caller_hex = gl.message.sender_address.as_hex
+        attempt_number = int(bounty.get("submissions_count", 0)) + 1
+        attempts = bounty.get("attempts")
+        if not isinstance(attempts, list):
+            attempts = []
+
+        attempts.append(
+            {
+                "attempt_number": attempt_number,
+                "submitter": caller_hex,
+                "proof_url": clean_url,
+                "proof_notes": clean_notes,
+                "verdict": verdict,
+                "score": score,
+                "summary": summary,
+                "evidence_status": evidence_status,
+                "has_evidence": has_evidence,
+            }
+        )
+
+        bounty["attempts"] = attempts
         bounty["proof_url"] = clean_url
         bounty["proof_notes"] = clean_notes
-        bounty["submitter"] = gl.message.sender_address.as_hex
-        bounty["status"] = verdict
+        bounty["submitter"] = caller_hex
         bounty["ai_verdict"] = verdict
         bounty["ai_score"] = score
         bounty["ai_summary"] = summary
         bounty["evidence_status"] = evidence_status
-        bounty["submissions_count"] = int(bounty.get("submissions_count", 0)) + 1
+        bounty["submissions_count"] = attempt_number
+
+        # Only an APPROVED ruling settles/closes the bounty; REJECTED attempts keep it OPEN.
+        if verdict == "APPROVED":
+            bounty["status"] = "APPROVED"
+            bounty["winner"] = caller_hex
+        else:
+            bounty["status"] = "OPEN"
 
         self.bounties[key] = json.dumps(bounty, separators=(",", ":"))
         return bounty
@@ -327,9 +403,11 @@ Respond with ONLY a valid JSON object matching this exact schema:
         bounty = json.loads(self.bounties[key])
         caller_hex = gl.message.sender_address.as_hex
         if bounty["creator"] != caller_hex:
-            raise gl.vm.UserError("Only the bounty creator can reopen a rejected bounty")
-        if bounty["status"] != "REJECTED":
-            raise gl.vm.UserError("Only rejected bounties can be reopened")
+            raise gl.vm.UserError("Only the bounty creator can reopen a bounty")
+        if bounty["status"] == "APPROVED":
+            raise gl.vm.UserError("Approved bounties are settled and cannot be reopened")
+        if bounty["status"] == "OPEN" and bounty.get("ai_verdict", "PENDING") == "PENDING":
+            raise gl.vm.UserError("Bounty is already open with no rejection to clear")
 
         bounty["status"] = "OPEN"
         bounty["ai_verdict"] = "PENDING"
@@ -370,7 +448,15 @@ Respond with ONLY a valid JSON object matching this exact schema:
             key = self.bounty_ids[idx]
             if key in self.bounties:
                 bounty = json.loads(self.bounties[key])
-                if bounty["status"] == target:
+                if target == "REJECTED":
+                    attempts = bounty.get("attempts")
+                    has_rejected_attempt = isinstance(attempts, list) and any(
+                        isinstance(a, dict) and a.get("verdict") == "REJECTED"
+                        for a in attempts
+                    )
+                    if bounty.get("status") == "REJECTED" or has_rejected_attempt:
+                        results.append(bounty)
+                elif bounty["status"] == target:
                     results.append(bounty)
         return results
 
@@ -384,11 +470,20 @@ Respond with ONLY a valid JSON object matching this exact schema:
         for key in self.bounty_ids:
             if key in self.bounties:
                 total += 1
-                st = json.loads(self.bounties[key])["status"]
+                bounty = json.loads(self.bounties[key])
+                st = bounty["status"]
                 if st == "OPEN":
                     open_count += 1
                 elif st == "APPROVED":
                     approved_count += 1
+
+                attempts = bounty.get("attempts")
+                if isinstance(attempts, list) and len(attempts) > 0:
+                    rejected_count += sum(
+                        1
+                        for a in attempts
+                        if isinstance(a, dict) and a.get("verdict") == "REJECTED"
+                    )
                 elif st == "REJECTED":
                     rejected_count += 1
 

@@ -7,10 +7,12 @@ import {
 } from "genlayer-js";
 import { localnet, studionet, testnetBradbury } from "genlayer-js/chains";
 import {
+  ExecutionResult,
   TransactionHashVariant,
+  TransactionResult,
   TransactionStatus,
-  isDecidedState,
-  transactionsStatusNameToNumber,
+  executionResultNumberToName,
+  transactionResultNumberToName,
   transactionsStatusNumberToName,
   type Account,
   type Address,
@@ -27,6 +29,7 @@ import type {
   ConsensusStage,
   FeeEstimateSummary,
   GenLayerNetworkKey,
+  SubmissionAttempt,
   WriteExecutionResult,
 } from "@/types/bounty";
 
@@ -245,6 +248,26 @@ function asRecord(value: unknown): Record<string, unknown> {
   return {};
 }
 
+function normalizeAttempt(raw: unknown, fallbackIndex: number): SubmissionAttempt | null {
+  const rec = asRecord(raw);
+  const rawVerdict = String(rec.verdict ?? "").toUpperCase();
+  if (rawVerdict !== "APPROVED" && rawVerdict !== "REJECTED") {
+    return null;
+  }
+
+  return {
+    attemptNumber: Number(rec.attempt_number ?? fallbackIndex + 1),
+    submitter: String(rec.submitter ?? ""),
+    proofUrl: String(rec.proof_url ?? ""),
+    proofNotes: String(rec.proof_notes ?? ""),
+    verdict: rawVerdict,
+    score: Number(rec.score ?? 0),
+    summary: String(rec.summary ?? ""),
+    evidenceStatus: Number(rec.evidence_status ?? 0),
+    hasEvidence: Boolean(rec.has_evidence ?? false),
+  };
+}
+
 function normalizeBounty(raw: unknown): Bounty {
   const rec = asRecord(raw);
   const rawStatus = String(rec.status ?? "OPEN").toUpperCase();
@@ -255,6 +278,11 @@ function normalizeBounty(raw: unknown): Bounty {
   const aiVerdict =
     rawVerdict === "APPROVED" || rawVerdict === "REJECTED" ? rawVerdict : "PENDING";
 
+  const rawAttempts = Array.isArray(rec.attempts) ? rec.attempts : [];
+  const attempts = rawAttempts
+    .map((item, idx) => normalizeAttempt(item, idx))
+    .filter((item): item is SubmissionAttempt => item !== null);
+
   return {
     id: Number(rec.id ?? 0),
     creator: String(rec.creator ?? ""),
@@ -263,6 +291,7 @@ function normalizeBounty(raw: unknown): Bounty {
     acceptanceCriteria: String(rec.acceptance_criteria ?? ""),
     rewardAmount: String(rec.reward_amount ?? ""),
     status,
+    winner: String(rec.winner ?? ""),
     proofUrl: String(rec.proof_url ?? ""),
     proofNotes: String(rec.proof_notes ?? ""),
     submitter: String(rec.submitter ?? ""),
@@ -271,6 +300,7 @@ function normalizeBounty(raw: unknown): Bounty {
     aiSummary: String(rec.ai_summary ?? ""),
     evidenceStatus: Number(rec.evidence_status ?? 0),
     submissionsCount: Number(rec.submissions_count ?? 0),
+    attempts,
   };
 }
 
@@ -286,7 +316,7 @@ export async function fetchBounties(
     address: contractAddress.trim() as Address,
     functionName: "get_bounties",
     args: [],
-    transactionHashVariant: TransactionHashVariant.LATEST_NONFINAL,
+    transactionHashVariant: TransactionHashVariant.LATEST_FINAL,
   });
   if (!Array.isArray(raw)) {
     return [];
@@ -306,7 +336,7 @@ export async function fetchBountyStats(
     address: contractAddress.trim() as Address,
     functionName: "get_stats",
     args: [],
-    transactionHashVariant: TransactionHashVariant.LATEST_NONFINAL,
+    transactionHashVariant: TransactionHashVariant.LATEST_FINAL,
   });
   const rec = asRecord(raw);
   return {
@@ -440,6 +470,7 @@ function mapStatusToConsensusStage(statusName?: TransactionStatus): ConsensusSta
     case TransactionStatus.APPEAL_COMMITTING:
       return "committing";
     case TransactionStatus.REVEALING:
+    case TransactionStatus.LEADER_REVEALING:
     case TransactionStatus.APPEAL_REVEALING:
       return "revealing";
     case TransactionStatus.ACCEPTED:
@@ -449,14 +480,72 @@ function mapStatusToConsensusStage(statusName?: TransactionStatus): ConsensusSta
     case TransactionStatus.UNDETERMINED:
     case TransactionStatus.CANCELED:
     case TransactionStatus.VALIDATORS_TIMEOUT:
+    case TransactionStatus.LEADER_TIMEOUT:
       return "error";
     default:
       return "pending";
   }
 }
 
+function resolveExecutionResultName(tx: GenLayerTransaction): ExecutionResult | undefined {
+  if (tx.txExecutionResultName) {
+    return tx.txExecutionResultName;
+  }
+  if (tx.txExecutionResult !== undefined && tx.txExecutionResult !== null) {
+    const map: Record<string, ExecutionResult> = executionResultNumberToName;
+    return map[String(tx.txExecutionResult)];
+  }
+  return undefined;
+}
+
+function resolveTransactionResultName(tx: GenLayerTransaction): TransactionResult | undefined {
+  if (tx.resultName) {
+    return tx.resultName;
+  }
+  const map: Record<string, TransactionResult> = transactionResultNumberToName;
+  if (tx.result !== undefined && tx.result !== null && String(tx.result) in map) {
+    return map[String(tx.result)];
+  }
+  if (
+    tx.lastRound?.result !== undefined &&
+    tx.lastRound?.result !== null &&
+    String(tx.lastRound.result) in map
+  ) {
+    return map[String(tx.lastRound.result)];
+  }
+  return undefined;
+}
+
+function hasAgreeingVotes(tx: GenLayerTransaction): boolean | null {
+  const consensusData = asRecord(
+    (tx as unknown as { consensus_data?: unknown }).consensus_data
+  );
+  const rawVotes = consensusData.votes;
+  if (rawVotes && typeof rawVotes === "object" && !Array.isArray(rawVotes)) {
+    const entries = Object.values(rawVotes as Record<string, unknown>)
+      .map((v) => String(v).trim().toLowerCase())
+      .filter((v) => v !== "" && v !== "idle");
+    if (entries.length > 0) {
+      const agreeCount = entries.filter(
+        (v) => v === "agree" || v === "majority_agree" || v === "finished_with_return"
+      ).length;
+      return agreeCount * 2 > entries.length;
+    }
+  }
+  const roundVotes = tx.lastRound?.validatorVotesName;
+  if (Array.isArray(roundVotes) && roundVotes.length > 0) {
+    const agreeCount = roundVotes.filter(
+      (v) => String(v).toUpperCase() === "FINISHED_WITH_RETURN"
+    ).length;
+    return agreeCount * 2 > roundVotes.length;
+  }
+  return null;
+}
+
 function extractTxFailureReason(tx: GenLayerTransaction): string {
   const statusName = resolveStatusName(tx);
+  const execName = resolveExecutionResultName(tx);
+  const resultName = resolveTransactionResultName(tx);
   const dataRecord = asRecord(tx.data);
   const consensusData = asRecord(
     (tx as unknown as { consensus_data?: unknown }).consensus_data
@@ -466,16 +555,201 @@ function extractTxFailureReason(tx: GenLayerTransaction): string {
     ? asRecord(leaderReceipts[0])
     : asRecord(leaderReceipts);
 
+  const lifecycleOutcome =
+    tx.lifecycle && "outcome" in tx.lifecycle ? tx.lifecycle.outcome : undefined;
+
   const possibleError =
     firstReceipt.error ||
     dataRecord.error ||
     firstReceipt.result ||
-    tx.txExecutionResultName ||
+    (execName && execName !== ExecutionResult.FINISHED_WITH_RETURN ? execName : undefined) ||
+    (resultName &&
+    resultName !== TransactionResult.AGREE &&
+    resultName !== TransactionResult.MAJORITY_AGREE
+      ? resultName
+      : undefined) ||
+    (lifecycleOutcome && lifecycleOutcome !== "accepted" ? lifecycleOutcome : undefined) ||
     statusName;
 
   return possibleError
-    ? `Transaction failed (${statusName ?? "UNKNOWN"}): ${String(possibleError)}`
-    : `Transaction did not reach consensus (${statusName ?? "UNKNOWN"}).`;
+    ? `Ruling not settled (${statusName ?? "UNKNOWN"}): ${String(possibleError)}`
+    : `Transaction did not reach finalized agreeing consensus (${statusName ?? "UNKNOWN"}).`;
+}
+
+const FAILED_TERMINAL_STATUSES = new Set<TransactionStatus>([
+  TransactionStatus.UNDETERMINED,
+  TransactionStatus.CANCELED,
+  TransactionStatus.VALIDATORS_TIMEOUT,
+  TransactionStatus.LEADER_TIMEOUT,
+]);
+
+const FAILED_EXECUTION_RESULTS = new Set<ExecutionResult>([
+  ExecutionResult.FINISHED_WITH_ERROR,
+  ExecutionResult.TIMEOUT,
+  ExecutionResult.NONDET_DISAGREE,
+  ExecutionResult.DETERMINISTIC_VIOLATION,
+]);
+
+const DISAGREEING_TX_RESULTS = new Set<TransactionResult>([
+  TransactionResult.DISAGREE,
+  TransactionResult.MAJORITY_DISAGREE,
+  TransactionResult.NO_MAJORITY,
+  TransactionResult.DETERMINISTIC_VIOLATION,
+  TransactionResult.TIMEOUT,
+  TransactionResult.MAJORITY_TIMEOUT,
+]);
+
+export function evaluateFinalizedConsensus(tx: GenLayerTransaction): {
+  finalized: boolean;
+  agreed: boolean;
+  stage: ConsensusStage;
+  statusName?: TransactionStatus;
+  resultName?: string;
+  reason?: string;
+} {
+  const statusName = resolveStatusName(tx);
+  const execName = resolveExecutionResultName(tx);
+  const resultName = resolveTransactionResultName(tx);
+  const consensusData = asRecord(
+    (tx as unknown as { consensus_data?: unknown }).consensus_data
+  );
+  const leaderReceipts = consensusData.leader_receipt;
+  const firstReceipt = Array.isArray(leaderReceipts)
+    ? asRecord(leaderReceipts[0])
+    : asRecord(leaderReceipts);
+
+  if (statusName && FAILED_TERMINAL_STATUSES.has(statusName)) {
+    return {
+      finalized: false,
+      agreed: false,
+      stage: "error",
+      statusName,
+      resultName,
+      reason: extractTxFailureReason(tx),
+    };
+  }
+
+  if (tx.lifecycle?.state === "canceled") {
+    return {
+      finalized: false,
+      agreed: false,
+      stage: "error",
+      statusName,
+      resultName,
+      reason: extractTxFailureReason(tx),
+    };
+  }
+
+  if (
+    (tx.lifecycle?.state === "decided" || tx.lifecycle?.state === "finalized") &&
+    tx.lifecycle.outcome &&
+    tx.lifecycle.outcome !== "accepted"
+  ) {
+    return {
+      finalized: statusName === TransactionStatus.FINALIZED,
+      agreed: false,
+      stage: "error",
+      statusName,
+      resultName,
+      reason: extractTxFailureReason(tx),
+    };
+  }
+
+  if (execName && FAILED_EXECUTION_RESULTS.has(execName)) {
+    return {
+      finalized: statusName === TransactionStatus.FINALIZED,
+      agreed: false,
+      stage: "error",
+      statusName,
+      resultName,
+      reason: extractTxFailureReason(tx),
+    };
+  }
+
+  if (resultName && DISAGREEING_TX_RESULTS.has(resultName)) {
+    return {
+      finalized: statusName === TransactionStatus.FINALIZED,
+      agreed: false,
+      stage: "error",
+      statusName,
+      resultName,
+      reason: extractTxFailureReason(tx),
+    };
+  }
+
+  const leaderExecResult = String(firstReceipt.execution_result ?? "").toUpperCase();
+  if (
+    firstReceipt.error ||
+    leaderExecResult === "ERROR" ||
+    leaderExecResult === "FINISHED_WITH_ERROR" ||
+    leaderExecResult === "TIMEOUT" ||
+    leaderExecResult === "NONDET_DISAGREE"
+  ) {
+    return {
+      finalized: statusName === TransactionStatus.FINALIZED,
+      agreed: false,
+      stage: "error",
+      statusName,
+      resultName,
+      reason: extractTxFailureReason(tx),
+    };
+  }
+
+  if (statusName !== TransactionStatus.FINALIZED) {
+    return {
+      finalized: false,
+      agreed: false,
+      stage: mapStatusToConsensusStage(statusName),
+      statusName,
+      resultName,
+    };
+  }
+
+  // Strictly require BOTH FINALIZED status AND successful agreeing execution
+  if (execName !== ExecutionResult.FINISHED_WITH_RETURN || !isSuccessful(tx)) {
+    return {
+      finalized: true,
+      agreed: false,
+      stage: "error",
+      statusName,
+      resultName,
+      reason: extractTxFailureReason(tx),
+    };
+  }
+
+  if (consensusData.final === false) {
+    return {
+      finalized: false,
+      agreed: false,
+      stage: "accepted",
+      statusName,
+      resultName,
+    };
+  }
+
+  const explicitAgree =
+    resultName === TransactionResult.AGREE ||
+    resultName === TransactionResult.MAJORITY_AGREE;
+  const voteCheck = hasAgreeingVotes(tx);
+
+  if (!explicitAgree && voteCheck !== true) {
+    return {
+      finalized: true,
+      agreed: false,
+      stage: "error",
+      statusName,
+      resultName,
+      reason: `Finalized transaction did not confirm agreeing consensus (result=${resultName ?? "UNVERIFIED"}).`,
+    };
+  }
+
+  return {
+    finalized: true,
+    agreed: true,
+    stage: "finalized",
+    statusName,
+    resultName: resultName ?? (voteCheck ? TransactionResult.MAJORITY_AGREE : undefined),
+  };
 }
 
 export async function pollTransactionConsensus(params: {
@@ -490,38 +764,20 @@ export async function pollTransactionConsensus(params: {
     hash,
     onStageChange,
     intervalMs = 2000,
-    maxAttempts = 90,
+    maxAttempts = 150,
   } = params;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const tx = await client.getTransaction({ hash });
     if (tx) {
-      const statusName = resolveStatusName(tx);
-      const stage = mapStatusToConsensusStage(statusName);
-      onStageChange?.(stage, tx);
+      const check = evaluateFinalizedConsensus(tx);
+      onStageChange?.(check.stage, tx);
 
-      const statusNum = statusName
-        ? transactionsStatusNameToNumber[statusName]
-        : String(tx.status ?? "");
+      if (check.stage === "error") {
+        throw new Error(check.reason ?? extractTxFailureReason(tx));
+      }
 
-      if (statusNum && isDecidedState(statusNum)) {
-        if (
-          statusName === TransactionStatus.UNDETERMINED ||
-          statusName === TransactionStatus.CANCELED ||
-          statusName === TransactionStatus.VALIDATORS_TIMEOUT
-        ) {
-          throw new Error(extractTxFailureReason(tx));
-        }
-
-        // Check execution result if present; StudioNet sometimes omits txExecutionResultName on older endpoints
-        if (
-          tx.txExecutionResultName &&
-          !isSuccessful(tx) &&
-          tx.txExecutionResultName !== "FINISHED_WITH_RETURN"
-        ) {
-          throw new Error(extractTxFailureReason(tx));
-        }
-
+      if (check.finalized && check.agreed) {
         return tx;
       }
     }
@@ -529,8 +785,9 @@ export async function pollTransactionConsensus(params: {
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
 
+  onStageChange?.("error");
   throw new Error(
-    `Timed out waiting for Optimistic Democracy consensus on transaction ${hash}.`
+    `Timed out waiting for FINALIZED agreeing consensus on transaction ${hash}. Ruling is not settled — please verify status and retry.`
   );
 }
 
@@ -593,11 +850,20 @@ export async function executeContractWrite(params: {
     onStageChange: (stage) => onStageChange?.(stage, txHash),
   });
 
-  const receiptStatus = String(resolveStatusName(receipt) ?? TransactionStatus.ACCEPTED);
+  const verification = evaluateFinalizedConsensus(receipt);
+  if (!verification.finalized || !verification.agreed) {
+    throw new Error(
+      verification.reason ??
+        "Transaction did not reach FINALIZED agreeing Optimistic Democracy consensus."
+    );
+  }
 
   return {
     txHash,
-    receiptStatus,
+    receiptStatus: String(verification.statusName ?? TransactionStatus.FINALIZED),
+    finalized: true,
+    consensusAgreed: true,
+    resultName: verification.resultName,
     data: receipt.data,
   };
 }

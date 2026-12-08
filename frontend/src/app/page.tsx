@@ -71,6 +71,10 @@ export default function HomePage() {
   const [busyBountyId, setBusyBountyId] = useState<number | null>(null);
   const [judgeStage, setJudgeStage] = useState<ConsensusStage>("idle");
   const [judgeTxHash, setJudgeTxHash] = useState<string | undefined>();
+  const [judgeError, setJudgeError] = useState<{
+    bountyId: number;
+    message: string;
+  } | null>(null);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [inlineContractInput, setInlineContractInput] = useState("");
@@ -271,6 +275,7 @@ export default function HomePage() {
     setBusyBountyId(payload.bountyId);
     setJudgeStage("estimating");
     setJudgeTxHash(undefined);
+    setJudgeError((prev) => (prev?.bountyId === payload.bountyId ? null : prev));
 
     try {
       const { account, provider } = await resolveActiveSigner();
@@ -287,19 +292,29 @@ export default function HomePage() {
         },
       });
 
+      if (!result.finalized || !result.consensusAgreed) {
+        throw new Error(
+          `Transaction ended in ${result.receiptStatus} without finalized agreeing consensus.`
+        );
+      }
+
       addToast({
         type: "success",
-        title: `AI Court ruled on Bounty #${payload.bountyId}`,
-        description: `Optimistic Democracy consensus reached (${result.receiptStatus}).`,
+        title: `AI Court ruling finalized on Bounty #${payload.bountyId}`,
+        description: `Consensus ${result.receiptStatus}${
+          result.resultName ? ` (${result.resultName})` : ""
+        }. Fetching finalized state.`,
         txHash: result.txHash,
       });
 
       await loadDocket(true);
     } catch (err) {
+      const message = formatGenLayerError(err);
+      setJudgeError({ bountyId: payload.bountyId, message });
       addToast({
         type: "error",
-        title: `Adjudication failed for Bounty #${payload.bountyId}`,
-        description: formatGenLayerError(err),
+        title: `Ruling not settled for Bounty #${payload.bountyId}`,
+        description: message,
       });
     } finally {
       setBusyBountyId(null);
@@ -349,10 +364,24 @@ export default function HomePage() {
     }
   };
 
+  const hasRejectedAttempt = useCallback((item: Bounty): boolean => {
+    if (item.status === "REJECTED") return true;
+    if (item.attempts.some((attempt) => attempt.verdict === "REJECTED")) {
+      return true;
+    }
+    return item.attempts.length === 0 && item.aiVerdict === "REJECTED";
+  }, []);
+
   const filteredBounties = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return bounties.filter((item) => {
-      if (activeTab !== "ALL" && item.status !== activeTab) {
+      if (activeTab === "OPEN" && item.status !== "OPEN") {
+        return false;
+      }
+      if (activeTab === "APPROVED" && item.status !== "APPROVED") {
+        return false;
+      }
+      if (activeTab === "REJECTED" && !hasRejectedAttempt(item)) {
         return false;
       }
       if (!query) return true;
@@ -364,13 +393,18 @@ export default function HomePage() {
         String(item.id) === query
       );
     });
-  }, [bounties, activeTab, searchQuery]);
+  }, [bounties, activeTab, searchQuery, hasRejectedAttempt]);
+
+  const rejectedBountiesCount = useMemo(
+    () => (bounties.length > 0 ? bounties.filter(hasRejectedAttempt).length : stats.rejected),
+    [bounties, hasRejectedAttempt, stats.rejected]
+  );
 
   const filterTabs: Array<{ key: BountyFilterTab; label: string; count: number }> = [
     { key: "ALL", label: "All", count: stats.total },
     { key: "OPEN", label: "Open", count: stats.open },
     { key: "APPROVED", label: "Approved", count: stats.approved },
-    { key: "REJECTED", label: "Rejected", count: stats.rejected },
+    { key: "REJECTED", label: "Rejected", count: rejectedBountiesCount },
   ];
 
   return (
@@ -597,7 +631,13 @@ export default function HomePage() {
                     activeAddress={activeAddress}
                     consensusStage={busyBountyId === bounty.id ? judgeStage : "idle"}
                     activeTxHash={busyBountyId === bounty.id ? judgeTxHash : undefined}
+                    consensusError={
+                      judgeError?.bountyId === bounty.id ? judgeError.message : null
+                    }
                     isBusy={busyBountyId === bounty.id}
+                    onDismissConsensusError={(id) =>
+                      setJudgeError((prev) => (prev?.bountyId === id ? null : prev))
+                    }
                     onJudgeBounty={handleJudgeBounty}
                     onReopenBounty={handleReopenBounty}
                   />

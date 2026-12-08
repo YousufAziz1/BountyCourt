@@ -45,7 +45,7 @@ export function StatsBar({ stats, isLoading }: StatsBarProps) {
     {
       label: "Rejected",
       value: stats.rejected,
-      sublabel: "Failed AI / web verification",
+      sublabel: "Rejected proof attempts (open bounties stay open)",
       icon: XCircle,
       accent: "text-rose-400",
       badgeBg: "bg-rose-500/15 text-rose-300 ring-rose-500/30",

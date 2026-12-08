@@ -20,6 +20,18 @@ export type ConsensusStage =
   | "finalized"
   | "error";
 
+export interface SubmissionAttempt {
+  attemptNumber: number;
+  submitter: string;
+  proofUrl: string;
+  proofNotes: string;
+  verdict: "APPROVED" | "REJECTED";
+  score: number;
+  summary: string;
+  evidenceStatus: number;
+  hasEvidence: boolean;
+}
+
 export interface Bounty {
   id: number;
   creator: string;
@@ -28,6 +40,7 @@ export interface Bounty {
   acceptanceCriteria: string;
   rewardAmount: string;
   status: BountyStatus;
+  winner: string;
   proofUrl: string;
   proofNotes: string;
   submitter: string;
@@ -36,6 +49,7 @@ export interface Bounty {
   aiSummary: string;
   evidenceStatus: number;
   submissionsCount: number;
+  attempts: SubmissionAttempt[];
 }
 
 export interface BountyStats {
@@ -67,6 +81,9 @@ export interface FeeEstimateSummary {
 export interface WriteExecutionResult<T = unknown> {
   txHash: string;
   receiptStatus: string;
+  finalized: boolean;
+  consensusAgreed: boolean;
+  resultName?: string;
   data?: T;
 }
 

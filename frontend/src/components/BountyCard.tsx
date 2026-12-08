@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Award,
   CheckCircle2,
   Clock,
@@ -17,14 +18,16 @@ import {
 } from "lucide-react";
 import { BOUNTY_PRESETS } from "@/components/CreateBountyForm";
 import { shortenAddress } from "@/lib/genlayer";
-import type { Bounty, ConsensusStage } from "@/types/bounty";
+import type { Bounty, ConsensusStage, SubmissionAttempt } from "@/types/bounty";
 
 interface BountyCardProps {
   bounty: Bounty;
   activeAddress: string | null;
   consensusStage: ConsensusStage;
   activeTxHash?: string;
+  consensusError?: string | null;
   isBusy: boolean;
+  onDismissConsensusError?: (bountyId: number) => void;
   onJudgeBounty: (payload: {
     bountyId: number;
     proofUrl: string;
@@ -38,7 +41,8 @@ const CONSENSUS_STEPS: Array<{ key: ConsensusStage[]; label: string }> = [
   { key: ["pending", "proposing"], label: "Leader Web + AI" },
   { key: ["committing"], label: "Validators Commit" },
   { key: ["revealing"], label: "Reveal Votes" },
-  { key: ["accepted", "finalized"], label: "Verdict Final" },
+  { key: ["accepted"], label: "Accepted -> Finalizing" },
+  { key: ["finalized"], label: "Finalized" },
 ];
 
 function getStepProgressIndex(stage: ConsensusStage): number {
@@ -51,13 +55,39 @@ export function BountyCard({
   activeAddress,
   consensusStage,
   activeTxHash,
+  consensusError,
   isBusy,
+  onDismissConsensusError,
   onJudgeBounty,
   onReopenBounty,
 }: BountyCardProps) {
   const [proofUrl, setProofUrl] = useState("");
   const [proofNotes, setProofNotes] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
+
+  const rejectedAttempts = useMemo<SubmissionAttempt[]>(() => {
+    const attempts = bounty.attempts ?? [];
+    const rejected = attempts.filter((item) => item.verdict === "REJECTED");
+    if (rejected.length > 0) {
+      return [...rejected].reverse();
+    }
+    if (attempts.length === 0 && bounty.aiVerdict === "REJECTED" && bounty.proofUrl) {
+      return [
+        {
+          attemptNumber: Math.max(1, bounty.submissionsCount),
+          submitter: bounty.submitter,
+          proofUrl: bounty.proofUrl,
+          proofNotes: bounty.proofNotes,
+          verdict: "REJECTED",
+          score: bounty.aiScore,
+          summary: bounty.aiSummary,
+          evidenceStatus: bounty.evidenceStatus,
+          hasEvidence: bounty.evidenceStatus >= 200 && bounty.evidenceStatus < 300,
+        },
+      ];
+    }
+    return [];
+  }, [bounty]);
 
   const matchingPreset = useMemo(
     () =>
@@ -171,10 +201,11 @@ export function BountyCard({
               </span>
             )}
           </span>
-          {bounty.submitter && (
+          {(bounty.winner || bounty.submitter) && (
             <span className="inline-flex items-center gap-1 font-mono">
               <ShieldCheck className="h-3.5 w-3.5 text-slate-500" />
-              Submitter: {shortenAddress(bounty.submitter)}
+              {bounty.status === "APPROVED" ? "Winner" : "Latest Submitter"}:{" "}
+              {shortenAddress(bounty.winner || bounty.submitter)}
               {isSubmitter && (
                 <span className="ml-1 rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-sans font-semibold text-indigo-300">
                   You
@@ -273,20 +304,53 @@ export function BountyCard({
               </p>
             )}
 
+            {consensusError && !isBusy && (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/40 bg-rose-950/35 p-3 text-xs text-rose-200"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                    <div>
+                      <p className="font-semibold text-rose-200">
+                        Ruling Not Settled — Failed Finalized Agreeing Consensus
+                      </p>
+                      <p className="mt-1 leading-relaxed text-rose-300/90">
+                        {consensusError}
+                      </p>
+                      <p className="mt-1 text-[11px] text-rose-400/90">
+                        The transaction did not reach FINALIZED agreeing consensus, so no outcome was marked as settled. You can inspect details and retry.
+                      </p>
+                    </div>
+                  </div>
+                  {onDismissConsensusError && (
+                    <button
+                      type="button"
+                      onClick={() => onDismissConsensusError(bounty.id)}
+                      className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/20"
+                    >
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Live Optimistic Democracy Consensus Status Loader */}
             {isBusy && consensusStage !== "idle" && (
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
                 <div className="flex items-center justify-between gap-2 text-xs font-medium text-amber-200">
                   <span className="flex items-center gap-2">
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
-                    Optimistic Democracy Consensus in Progress
+                    Awaiting FINALIZED Agreeing Consensus
                   </span>
                   <span className="font-mono text-[11px] uppercase text-amber-300">
                     {consensusStage}
                   </span>
                 </div>
 
-                <div className="mt-3 grid grid-cols-5 gap-1.5">
+                <div className="mt-3 grid grid-cols-3 gap-1.5 sm:grid-cols-6">
                   {CONSENSUS_STEPS.map((step, index) => {
                     const completed = index < activeStepIdx;
                     const current = index === activeStepIdx;
@@ -343,10 +407,85 @@ export function BountyCard({
               )}
             </button>
           </form>
+
+          {/* Past Rejected Attempts (Bounty stays OPEN for legitimate contributors) */}
+          {rejectedAttempts.length > 0 && (
+            <div className="mt-4 space-y-2.5 border-t border-slate-800/80 pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-rose-300">
+                  <XCircle className="h-3.5 w-3.5" />
+                  Prior Rejected {rejectedAttempts.length === 1 ? "Attempt" : "Attempts"} (
+                  {rejectedAttempts.length}) — Bounty Still Open
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  Failed attempts do not close open bounties
+                </span>
+              </div>
+
+              {rejectedAttempts.slice(0, 3).map((attempt) => (
+                <div
+                  key={`${attempt.attemptNumber}-${attempt.proofUrl}`}
+                  className="rounded-xl border border-rose-500/25 bg-rose-950/20 p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-md bg-rose-500/20 px-2 py-0.5 text-[11px] font-bold text-rose-300">
+                        Attempt #{attempt.attemptNumber}: REJECTED
+                      </span>
+                      <span className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                        <Globe className="h-2.5 w-2.5 text-slate-400" />
+                        HTTP {attempt.evidenceStatus > 0 ? attempt.evidenceStatus : "ERR"}
+                      </span>
+                      {attempt.submitter && (
+                        <span className="font-mono text-[11px] text-slate-400">
+                          by {shortenAddress(attempt.submitter)}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <div className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          className="h-full rounded-full bg-rose-400"
+                          style={{
+                            width: `${Math.max(0, Math.min(100, attempt.score))}%`,
+                          }}
+                        />
+                      </div>
+                      <span className="font-mono text-xs font-bold text-rose-300">
+                        {attempt.score}/100
+                      </span>
+                    </div>
+                  </div>
+
+                  <p className="mt-2 text-xs leading-relaxed text-slate-200">
+                    {attempt.summary}
+                  </p>
+
+                  {attempt.proofUrl && (
+                    <a
+                      href={attempt.proofUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-2 inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px] text-slate-400 underline decoration-slate-700 underline-offset-4 transition hover:text-rose-300"
+                    >
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                      <span className="truncate">{attempt.proofUrl}</span>
+                    </a>
+                  )}
+                </div>
+              ))}
+              {rejectedAttempts.length > 3 && (
+                <p className="text-[11px] text-slate-500">
+                  + {rejectedAttempts.length - 3} earlier rejected submission(s) recorded on-chain.
+                </p>
+              )}
+            </div>
+          )}
         </div>
       )}
 
-      {/* APPROVED / REJECTED: On-Chain AI Verdict + Score + Summary */}
+      {/* APPROVED / Legacy REJECTED: Finalized On-Chain AI Verdict + Score + Summary */}
       {bounty.status !== "OPEN" && (
         <div
           className={`mt-4 rounded-xl border p-4 ${
@@ -365,7 +504,7 @@ export function BountyCard({
                 }`}
               >
                 <Gavel className="h-3.5 w-3.5" />
-                AI Verdict: {bounty.aiVerdict}
+                Finalized Verdict: {bounty.aiVerdict}
               </span>
               <span className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900/80 px-2 py-1 font-mono text-[11px] text-slate-300">
                 <Globe className="h-3 w-3 text-slate-400" />
@@ -432,6 +571,14 @@ export function BountyCard({
             <p className="mt-2 text-xs text-slate-400">
               <span className="font-medium text-slate-300">Contributor notes:</span>{" "}
               {bounty.proofNotes}
+            </p>
+          )}
+
+          {bounty.status === "APPROVED" && rejectedAttempts.length > 0 && (
+            <p className="mt-2 text-[11px] text-slate-400">
+              Settled after {bounty.submissionsCount} submission(s) (including{" "}
+              {rejectedAttempts.length} prior rejected attempt
+              {rejectedAttempts.length === 1 ? "" : "s"}).
             </p>
           )}
         </div>
