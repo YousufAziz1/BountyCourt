@@ -4,7 +4,7 @@
 
 Instead of relying on centralized moderators or slow human arbitration panels, BountyCourt enables anyone to publish a bounty with natural-language acceptance criteria on-chain. When a contributor submits a deliverable proof URL (GitHub raw code, README, documentation page, or live REST API endpoint), GenLayer validators independently fetch the live web evidence and evaluate compliance using LLMs under **Optimistic Democracy** consensus.
 
-- **Live StudioNet Contract**: `0xC5ee58381d1203E071e455B563cc5B795fDC147C`
+- **Live StudioNet Contract**: `0xC91928dd84284DCf5aBc34a34CBF7f98195842C0`
 - **Repository**: [https://github.com/YousufAziz1/BountyCourt](https://github.com/YousufAziz1/BountyCourt)
 
 ---
@@ -29,6 +29,11 @@ flowchart TD
 2. **Stage 2 — AI Deliverable Adjudication (`gl.vm.run_nondet` + `gl.nondet.exec_prompt`)**: The leader extracts clean readable content from the live HTTP response, evaluates it against the bounty's scope and acceptance rubric, and proposes a JSON ruling (`verdict`, `score`, `summary`). Validators independently fetch and evaluate the same proof and verify that the leader returned valid structured fields, agrees on `"APPROVED"` vs `"REJECTED"`, and stays within a `25`-point score tolerance.
 
 ---
+
+### Corrected-Flow Guarantees
+- **Separate attempt outcomes**: every submission is recorded as its own attempt. A REJECTED attempt never closes the bounty — it stays `OPEN` for legitimate contributors, so an unrelated failing submission cannot close another person's bounty. Only an APPROVED attempt settles it.
+- **Deterministic approval gate**: contract code overrides the model — `APPROVED` only for readable 2xx evidence, AI score at least 70, and APPROVED consensus verdict. Regression tests cover unreachable high-score APPROVED output, empty-body evidence, and reachable low-score APPROVED output, all forced `REJECTED`.
+- **Finalized agreeing consensus**: the frontend presents a ruling as settled only after the transaction reaches `FINALIZED` status with successful agreeing consensus; intermediate states keep polling and are shown as not settled.
 
 ## Repository Structure
 
@@ -131,4 +136,17 @@ Open [http://localhost:3000](http://localhost:3000).
 3. Once the new bounty card appears under **Open**, click **Fill Preset Proof URL** (`https://raw.githubusercontent.com/genlayerlabs/genlayer-js/main/README.md`) and click **Submit Proof & Judge with GenLayer AI**.
 4. Watch the live **Optimistic Democracy Consensus** tracker step through `Sign & Fees` → `Leader Web + AI` → `Validators Commit` → `Reveal Votes` → `Verdict Final`.
 5. Inspect the on-chain **AI Verdict (`APPROVED`)**, **Score (`0–100`)**, **HTTP Status (`200`)**, and **AI Ruling Summary**.
-6. Want to test a failed dispute? Use the **404 Dispute Test** preset and submit its broken URL (`https://jsonplaceholder.typicode.com/posts/999999`) to see the contract reject it (`REJECTED`), then click **Reopen Bounty** as the creator and resubmit `https://jsonplaceholder.typicode.com/users/1` to pass!
+6. Want to test a failed dispute? Use the **404 Dispute Test** preset and submit its broken URL (`https://jsonplaceholder.typicode.com/posts/999999`): it is recorded as a separate `REJECTED` attempt and the bounty stays `OPEN` (a failing submission cannot close it). Then submit `https://jsonplaceholder.typicode.com/users/1` as a new attempt to pass and settle it.
+
+## Corrected-Flow Evidence (StudioNet, 2026-12-15)
+
+Bounty #5 on corrected contract `0xC91928dd84284DCf5aBc34a34CBF7f98195842C0`,
+run with three distinct wallets — creator `0xCE3bFcb8C1175F4DBd59befC5F86e0caB75451A9`,
+unrelated submitter `0x85dD80E0d4f7e1Adcb45621714445121C18F87D1`, contributor `0xDE35d10F15390f751e393Bd588fb395Fd4eC6239`.
+Each transaction was awaited to `FINALIZED`. Both attempts remain recorded on the bounty.
+
+| Step | Execution | Transaction |
+|---|---|---|
+| Creator opens bounty #5 (ERC-20 reference) | `FINISHED_WITH_RETURN` | [0xd891cf9d…](https://explorer-studio.genlayer.com/tx/0xd891cf9df9b5b2b25fdf80e08c0133d612cad77fec50d3244b2f70e0dff7647c) |
+| Unrelated wallet submits 404 proof -> separate REJECTED attempt (score 0, HTTP 404), bounty stays OPEN | `FINISHED_WITH_RETURN` | [0x061eebe1…](https://explorer-studio.genlayer.com/tx/0x061eebe13545e7d9b0228d3942ce16d304f86b21258e2df2aa65530176c5beac) |
+| Legitimate contributor submits readable HTTP 200 ERC-20 source -> APPROVED (score 95), bounty settles, winner = contributor | `FINISHED_WITH_RETURN` | [0x5d838d92…](https://explorer-studio.genlayer.com/tx/0x5d838d9285944777ce69b2661b5a0f1ccfa75eeaad9b0033e710adbb7ad1a197) |

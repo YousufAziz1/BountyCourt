@@ -38,8 +38,8 @@ Freelance marketplaces, Web3 grant programs, and open-source bounty boards face 
 
 ## How to Test Live
 - **Repository**: https://github.com/YousufAziz1/BountyCourt
-- **Deployed StudioNet Contract**: `0xC5ee58381d1203E071e455B563cc5B795fDC147C`
+- **Deployed StudioNet Contract**: `0xC91928dd84284DCf5aBc34a34CBF7f98195842C0`
 
-1. Deploy `contracts/bounty_court.py` on **GenLayer Studio** (`studio.genlayer.com`) with zero constructor arguments (or connect to `0xC5ee58381d1203E071e455B563cc5B795fDC147C` on `studionet`).
+1. Deploy `contracts/bounty_court.py` on **GenLayer Studio** (`studio.genlayer.com`) with zero constructor arguments (or connect to `0xC91928dd84284DCf5aBc34a34CBF7f98195842C0` on `studionet`).
 2. Run the Next.js frontend (`cd frontend && npm install && npm run dev`) or deploy `frontend/` to Vercel with `NEXT_PUBLIC_CONTRACT_ADDRESS` and `NEXT_PUBLIC_GENLAYER_NETWORK=studionet`.
 3. Click the **SDK Docs Audit** preset → **Publish Bounty On-Chain** → **Fill Preset Proof URL** → **Submit Proof & Judge with GenLayer AI** to observe live web fetching, LLM adjudication, and validator consensus end-to-end.
